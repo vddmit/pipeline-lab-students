@@ -31,12 +31,28 @@ jobs:
             - run: pytest app/tests -v
 
     docker:
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+            image: ${{ steps.version.outputs.image }}
         needs: lint-test
         runs-on: ubuntu-latest
         steps:
             - uses: actions/checkout@v6
 
             - uses: docker/setup-buildx-action@v3
+
+            - name: Application version
+              id: version
+              run: |
+                  version="$GITHUB_SHA"
+                  suffix=""
+                  if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+                    version="${GITHUB_REF_NAME#v}"
+                    suffix="-$version"
+                  fi
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+                  echo "suffix=$suffix" >> "$GITHUB_OUTPUT"
+                  echo "image=$IMAGE:sha-$GITHUB_SHA$suffix" >> "$GITHUB_OUTPUT"
 
             - name: Image metadata
               id: meta
@@ -45,32 +61,24 @@ jobs:
                   images: ${{ env.IMAGE }}
                   flavor: latest=false
                   tags: |
-                      type=sha,format=long
+                      type=sha,format=long,suffix=${{ steps.version.outputs.suffix }}
                       type=semver,pattern={{version}}
                       type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-
-            - name: Application version
-              run: |
-                  version="$GITHUB_SHA"
-                  if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-                    version="${GITHUB_REF_NAME#v}"
-                  fi
-                  echo "APP_VERSION=$version" >> "$GITHUB_ENV"
 
             - name: Build image
               uses: docker/build-push-action@v6
               with:
                   context: app
                   load: true
-                  build-args: APP_VERSION=${{ env.APP_VERSION }}
-                  tags: ${{ env.IMAGE }}:sha-${{ github.sha }}
+                  build-args: APP_VERSION=${{ steps.version.outputs.version }}
+                  tags: ${{ steps.version.outputs.image }}
                   cache-from: type=gha
                   cache-to: type=gha,mode=max
 
             - name: Scan image with Trivy
               uses: aquasecurity/trivy-action@v0.36.0
               with:
-                  image-ref: ${{ env.IMAGE }}:sha-${{ github.sha }}
+                  image-ref: ${{ steps.version.outputs.image }}
                   severity: CRITICAL,HIGH
                   ignore-unfixed: true
                   trivyignores: .trivyignore
@@ -89,5 +97,38 @@ jobs:
                   context: app
                   push: true
                   cache-from: type=gha
-                  build-args: APP_VERSION=${{ env.APP_VERSION }}
+                  build-args: APP_VERSION=${{ steps.version.outputs.version }}
                   tags: ${{ steps.meta.outputs.tags }}
+
+    smoke:
+        needs: docker
+        runs-on: ubuntu-latest
+        permissions:
+            packages: read
+        steps:
+            - uses: docker/login-action@v3
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Run published image
+              run: |
+                  image="${{ needs.docker.outputs.image }}"
+                  docker pull "$image"
+                  docker run -d --name smoke -p 8000:8000 "$image" python -c '
+                  from app import app
+                  app.view_functions["health"] = lambda: ("test failure", 500)
+                  app.run(host="0.0.0.0", port=8000)'
+
+            - name: Check health and version
+              env:
+                  EXPECTED: ${{ needs.docker.outputs.version }}
+              run: |
+                  curl -fsS --retry 5 --retry-delay 1 --retry-all-errors \
+                    http://localhost:8000/health | tee health.json
+                  jq -e '.status == "ok"' health.json
+                  curl -fsS http://localhost:8000/ | tee index.json
+                  jq -e --arg v "$EXPECTED" \
+                    '.version == $v' index.json
+              shell: bash
